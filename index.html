@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ko" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Micro Image Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { user-select: none; -webkit-user-select: none; overflow: hidden; }
+    .checkerboard {
+      background-image: repeating-conic-gradient(#1e293b 0% 25%, #0f172a 0% 50%);
+      background-size: 16px 16px;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #090d16; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 h-screen flex flex-col font-sans">
+
+  <!-- 상단 네비게이션 탭 (6대 모드) -->
+  <header class="h-12 border-b border-slate-800 bg-slate-900/90 px-3 flex items-center justify-between shrink-0">
+    <div class="flex items-center gap-1" id="tabBar">
+      <button data-tab="viewer" class="tab-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition">
+        👁️ 빠른 뷰어
+      </button>
+      <button data-tab="paint" class="tab-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition">
+        ✏️ 그림판 편집
+      </button>
+      <span class="text-slate-700 mx-0.5">|</span>
+      <button data-tab="resizer" class="tab-btn px-2.5 py-1.5 rounded-lg text-xs font-bold bg-cyan-950 text-cyan-400 border border-cyan-800 transition">
+        📐 리사이저
+      </button>
+      <button data-tab="compressor" class="tab-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition">
+        📥 압축기
+      </button>
+      <button data-tab="remover" class="tab-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition">
+        ✂️ AI 누끼
+      </button>
+      <button data-tab="favicon" class="tab-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition">
+        ⭐ 파비콘
+      </button>
+    </div>
+
+    <div class="flex items-center gap-2 text-[11px] text-slate-400">
+      <button id="openFileBtn" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded border border-slate-700 font-medium transition">
+        📂 파일 열기
+      </button>
+      <button id="openFolderBtn" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-400 rounded border border-slate-700 font-medium transition" title="여러 장을 선택하여 휠로 고속 탐색">
+        📚 다중/폴더 뷰어 열기
+      </button>
+      <button id="pasteTriggerBtn" class="px-2 py-1 bg-slate-900 hover:bg-slate-800 text-slate-300 rounded border border-slate-800 font-mono transition">
+        Ctrl+V 붙여넣기
+      </button>
+    </div>
+  </header>
+
+  <!-- 메인 워크스페이스 -->
+  <main class="flex-1 flex overflow-hidden relative">
+
+    <!-- 초기 드롭존 -->
+    <div id="emptyDropZone" class="flex-1 m-6 border-2 border-dashed border-slate-800 hover:border-cyan-500/60 bg-slate-900/30 rounded-2xl flex flex-col items-center justify-center cursor-pointer transition">
+      <input type="file" id="hiddenFileInput" accept="image/*" multiple class="hidden" />
+      <div class="text-4xl mb-3">🖼️</div>
+      <p class="text-sm font-semibold text-slate-200">이미지(1장 또는 여러 장)를 끌어다 놓거나 클릭하여 선택하세요</p>
+      <p class="text-xs text-slate-500 mt-1">여러 장을 드롭하면 <strong class="text-cyan-400">ACDSee 휠 뷰어</strong>가 작동하며, <strong class="text-cyan-400">Ctrl + V</strong>로 캡처 이미지를 바로 열 수 있습니다</p>
+    </div>
+
+    <!-- 작업 영역 -->
+    <div id="activeWorkspace" class="hidden flex-1 flex overflow-hidden">
+
+      <!-- 좌측 메인 뷰포트 -->
+      <div class="flex-1 flex flex-col bg-slate-950 p-4 overflow-hidden items-center justify-center relative">
+        
+        <!-- 0-A. 빠른 뷰어 (ACDSee Wheel Mode) -->
+        <div id="view-viewer" class="tool-view hidden flex-col items-center justify-between w-full h-full select-none">
+          <div class="w-full flex justify-between items-center bg-slate-900/80 border border-slate-800 px-3 py-1.5 rounded-lg text-xs">
+            <span id="viewerFileName" class="text-slate-200 font-medium truncate max-w-md">image.png</span>
+            <div class="flex items-center gap-4 font-mono">
+              <span id="viewerRes" class="text-slate-400">0 x 0</span>
+              <span id="viewerIndex" class="px-2 py-0.5 bg-cyan-950 text-cyan-400 rounded border border-cyan-800 font-bold">1 / 1</span>
+            </div>
+          </div>
+          <div id="viewerStage" class="flex-1 w-full my-2 bg-slate-900/40 border border-slate-800/80 rounded-xl flex items-center justify-center overflow-hidden relative cursor-ns-resize">
+            <img id="viewerImg" class="max-w-full max-h-full object-contain transition-transform duration-75" />
+            <button id="prevImgBtn" class="absolute left-3 px-3 py-2 bg-slate-950/70 hover:bg-slate-800 text-slate-200 rounded-lg border border-slate-700 text-xs">◀</button>
+            <button id="nextImgBtn" class="absolute right-3 px-3 py-2 bg-slate-950/70 hover:bg-slate-800 text-slate-200 rounded-lg border border-slate-700 text-xs">▶</button>
+          </div>
+          <div class="text-[11px] text-slate-500">
+            💡 이미지 위에서 <strong class="text-slate-300">마우스 휠(위/아래)</strong> 또는 <strong class="text-slate-300">좌/우 방향키(←/→)</strong>로 초고속 탐색 | <strong class="text-cyan-400">휠 클릭(또는 더블클릭)</strong> 시 100% 원본 배율 토글
+          </div>
+        </div>
+
+        <!-- 0-B. 그림판 어노테이션 & 편집 뷰 -->
+        <div id="view-paint" class="tool-view hidden flex-col items-center justify-center w-full h-full">
+          <div class="text-xs text-slate-400 mb-2 flex justify-between w-full px-1">
+            <span>캔버스 위에서 마우스를 드래그하여 그리기 / 모자이크 / 영역 자르기를 수행하세요</span>
+            <span id="paintResInfo" class="font-mono text-cyan-400">0 x 0 px</span>
+          </div>
+          <div class="flex-1 w-full bg-slate-900/60 border border-slate-800 rounded-xl flex items-center justify-center p-3 overflow-auto checkerboard">
+            <canvas id="paintCanvas" class="max-w-full max-h-full object-contain shadow-xl cursor-crosshair bg-transparent"></canvas>
+          </div>
+        </div>
+
+        <!-- 1. 리사이저 뷰 -->
+        <div id="view-resizer" class="tool-view flex flex-col items-center justify-center w-full h-full">
+          <div class="text-xs text-slate-400 mb-2">
+            타깃 해상도: <strong id="resStats" class="text-cyan-400 font-mono">0 x 0 px</strong>
+          </div>
+          <div class="flex-1 w-full bg-slate-900/60 border border-slate-800 rounded-xl flex items-center justify-center p-4 overflow-hidden">
+            <canvas id="resizerCanvas" class="max-w-full max-h-full object-contain rounded shadow-lg"></canvas>
+          </div>
+        </div>
+
+        <!-- 2. 압축기 뷰 -->
+        <div id="view-compressor" class="tool-view hidden w-full h-full flex flex-col justify-center">
+          <div class="grid grid-cols-2 gap-4 h-full max-h-[540px]">
+            <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-3 flex flex-col">
+              <div class="flex justify-between text-xs text-slate-400 mb-2">
+                <span>원본 (Original)</span>
+                <span id="origSizeText" class="font-mono text-slate-200">0 KB</span>
+              </div>
+              <div class="flex-1 flex items-center justify-center overflow-hidden bg-slate-950 rounded-lg p-2">
+                <img id="compOrigImg" class="max-h-full max-w-full object-contain" />
+              </div>
+            </div>
+            <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-3 flex flex-col">
+              <div class="flex justify-between text-xs mb-2">
+                <span class="text-cyan-400 font-semibold">압축 결과 (<span id="savedPctText" class="text-emerald-400">-0%</span>)</span>
+                <span id="compSizeText" class="font-mono text-cyan-400 font-bold">0 KB</span>
+              </div>
+              <div class="flex-1 flex items-center justify-center overflow-hidden bg-slate-950 rounded-lg p-2">
+                <img id="compResultImg" class="max-h-full max-w-full object-contain" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. AI 누끼 뷰 -->
+        <div id="view-remover" class="tool-view hidden w-full h-full flex flex-col justify-center">
+          <div class="grid grid-cols-2 gap-4 h-full max-h-[540px]">
+            <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-3 flex flex-col">
+              <span class="text-xs text-slate-400 mb-2">원본 이미지</span>
+              <div class="flex-1 flex items-center justify-center overflow-hidden bg-slate-950 rounded-lg p-2">
+                <img id="remOrigImg" class="max-h-full max-w-full object-contain" />
+              </div>
+            </div>
+            <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-3 flex flex-col">
+              <span class="text-xs text-cyan-400 font-semibold mb-2">투명 배경 결과 (AI Cutout)</span>
+              <div class="flex-1 flex items-center justify-center overflow-hidden checkerboard rounded-lg p-2">
+                <img id="remResultImg" class="max-h-full max-w-full object-contain hidden" />
+                <div id="remPlaceholder" class="text-xs text-slate-500 text-center">
+                  우측 패널에서 <strong class="text-cyan-400">[AI 배경 제거 실행]</strong> 버튼을 눌러주세요.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. 파비콘 뷰 -->
+        <div id="view-favicon" class="tool-view hidden w-full h-full overflow-y-auto p-2">
+          <div id="faviconGrid" class="grid grid-cols-3 gap-3 mb-4"></div>
+          <div class="bg-slate-900 border border-slate-800 p-3 rounded-xl">
+            <div class="flex justify-between items-center mb-1.5">
+              <span class="text-xs font-semibold text-slate-400">HTML Meta Tags</span>
+              <button id="copyMetaBtn" class="text-xs text-cyan-400 hover:underline">태그 복사</button>
+            </div>
+            <pre id="metaSnippet" class="bg-slate-950 p-2.5 rounded text-[11px] font-mono text-slate-300 overflow-x-auto select-all">&lt;link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"&gt;
+&lt;link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png"&gt;
+&lt;link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"&gt;</pre>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- 우측 컨트롤 패널 -->
+      <aside class="w-72 border-l border-slate-800 bg-slate-900/60 p-4 flex flex-col justify-between shrink-0 overflow-y-auto">
+        
+        <div class="space-y-4">
+          <!-- 패널 0-A: 빠른 뷰어 옵션 -->
+          <div id="panel-viewer" class="tool-panel hidden space-y-4">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">ACDSee Fast Viewer</h3>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              탐색기에서 여러 장의 사진을 한꺼번에 드래그 앤 드롭하거나 상단 <strong class="text-cyan-400">[다중/폴더 뷰어 열기]</strong>로 묶음 이미지를 불러오세요.
+            </p>
+            <div class="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-1.5 text-xs text-slate-300">
+              <div>• <strong>마우스 휠 ↑/↓</strong> : 이전 / 다음 사진</div>
+              <div>• <strong>방향키 ←/→</strong> : 이전 / 다음 사진</div>
+              <div>• <strong>더블클릭</strong> : 확대 / 화면 맞춤</div>
+            </div>
+            <button id="sendToPaintBtn" class="w-full py-2.5 bg-cyan-950 hover:bg-cyan-900 text-cyan-300 border border-cyan-800 rounded-lg text-xs font-bold transition">
+              ✏️ 이 사진 그림판으로 편집하기
+            </button>
+          </div>
+
+          <!-- 패널 0-B: 그림판 어노테이션 도구 -->
+          <div id="panel-paint" class="tool-panel hidden space-y-3.5">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">Paint & Annotation</h3>
+            
+            <div>
+              <label class="text-xs text-slate-400 block mb-1.5">그리기 도구 선택</label>
+              <div class="grid grid-cols-2 gap-1.5 text-xs">
+                <button data-ptool="pen" class="ptool-btn py-1.5 px-2 bg-cyan-950 text-cyan-400 border border-cyan-800 rounded font-bold text-left">✏️ 자유 펜</button>
+                <button data-ptool="arrow" class="ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left">↗️ 화살표</button>
+                <button data-ptool="rect" class="ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left">⬜ 사각형 박스</button>
+                <button data-ptool="circle" class="ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left">⭕ 원형 강조</button>
+                <button data-ptool="line" class="ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left">📏 직선</button>
+                <button data-ptool="text" class="ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left">🔤 텍스트 삽입</button>
+                <button data-ptool="mosaic" class="ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left">🟦 모자이크</button>
+                <button data-ptool="crop" class="ptool-btn py-1.5 px-2 bg-slate-950 text-amber-300 border border-slate-800 rounded text-left">✂️ 영역 자르기</button>
+              </div>
+            </div>
+
+            <div id="textInputWrap" class="hidden">
+              <label class="text-xs text-slate-400 block mb-1">삽입할 텍스트 (클릭 위치에 찍힘)</label>
+              <input type="text" id="paintTextInput" placeholder="여기에 텍스트 입력..." class="w-full p-1.5 bg-slate-950 border border-slate-700 rounded text-xs text-slate-100 focus:border-cyan-500 focus:outline-none" />
+            </div>
+
+            <div>
+              <label class="text-xs text-slate-400 block mb-1.5">색상 선택</label>
+              <div class="flex items-center gap-1.5">
+                <button data-color="#ef4444" class="pcolor-btn w-6 h-6 rounded-full bg-red-500 ring-2 ring-white"></button>
+                <button data-color="#facc15" class="pcolor-btn w-6 h-6 rounded-full bg-yellow-400"></button>
+                <button data-color="#22d3ee" class="pcolor-btn w-6 h-6 rounded-full bg-cyan-400"></button>
+                <button data-color="#4ade80" class="pcolor-btn w-6 h-6 rounded-full bg-green-400"></button>
+                <button data-color="#ffffff" class="pcolor-btn w-6 h-6 rounded-full bg-white"></button>
+                <button data-color="#000000" class="pcolor-btn w-6 h-6 rounded-full bg-black border border-slate-600"></button>
+                <input type="color" id="customColorPicker" value="#ef4444" class="w-6 h-6 bg-transparent cursor-pointer border-0 p-0" />
+              </div>
+            </div>
+
+            <div>
+              <div class="flex justify-between text-xs mb-1">
+                <span class="text-slate-400">선 굵기 / 강도</span>
+                <strong id="strokeVal" class="text-cyan-400 font-mono">4px</strong>
+              </div>
+              <input type="range" id="strokeRange" min="1" max="24" value="4" class="w-full accent-cyan-500 cursor-pointer" />
+            </div>
+
+            <div class="grid grid-cols-2 gap-1.5 pt-1">
+              <button id="paintUndoBtn" class="py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs font-semibold border border-slate-700">
+                ↩️ 실행 취소 (Ctrl+Z)
+              </button>
+              <button id="paintResetBtn" class="py-1.5 bg-slate-800 hover:bg-slate-700 text-rose-400 rounded text-xs font-semibold border border-slate-700">
+                🗑️ 초기화
+              </button>
+            </div>
+
+            <button id="applyPaintToOrigBtn" class="w-full py-2 bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border border-emerald-800 rounded-lg text-xs font-bold transition">
+              ✅ 편집본을 다른 도구(리사이즈/압축)에 반영
+            </button>
+          </div>
+
+          <!-- 패널 1: 리사이저 옵션 -->
+          <div id="panel-resizer" class="tool-panel space-y-4">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">Resizer Options</h3>
+            <div>
+              <label class="text-xs text-slate-400 block mb-1">Width (px)</label>
+              <input type="number" id="widthInput" class="w-full p-2 bg-slate-950 border border-slate-800 rounded text-xs font-mono text-slate-100 focus:border-cyan-500 focus:outline-none" />
+            </div>
+            <div>
+              <label class="text-xs text-slate-400 block mb-1">Height (px)</label>
+              <input type="number" id="heightInput" class="w-full p-2 bg-slate-950 border border-slate-800 rounded text-xs font-mono text-slate-100 focus:border-cyan-500 focus:outline-none" />
+            </div>
+            <label class="flex items-center gap-2 p-2 bg-slate-950 border border-slate-800 rounded cursor-pointer text-xs text-slate-300">
+              <input type="checkbox" id="lockAspect" checked class="accent-cyan-500" />
+              <span>비율 고정 (Lock Aspect Ratio)</span>
+            </label>
+            <div>
+              <span class="text-xs text-slate-400 block mb-1.5">빠른 배율 프리셋</span>
+              <div class="grid grid-cols-4 gap-1.5 text-xs">
+                <button data-scale="0.25" class="preset-btn py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded text-slate-300">25%</button>
+                <button data-scale="0.5" class="preset-btn py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded text-slate-300">50%</button>
+                <button data-scale="0.75" class="preset-btn py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded text-slate-300">75%</button>
+                <button data-scale="1" class="preset-btn py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded text-slate-300">100%</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 패널 2: 압축기 옵션 -->
+          <div id="panel-compressor" class="tool-panel hidden space-y-4">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">Compression Options</h3>
+            <div>
+              <div class="flex justify-between text-xs mb-1">
+                <span class="text-slate-400">품질 (Quality)</span>
+                <strong id="qualityVal" class="text-cyan-400 font-mono">80%</strong>
+              </div>
+              <input type="range" id="qualityRange" min="10" max="100" value="80" class="w-full accent-cyan-500 cursor-pointer" />
+            </div>
+            <div>
+              <label class="text-xs text-slate-400 block mb-1">출력 포맷 (Format)</label>
+              <select id="formatSelect" class="w-full bg-slate-950 border border-slate-800 text-slate-200 p-2 rounded text-xs font-mono focus:outline-none">
+                <option value="image/webp">WebP (고효율 추천)</option>
+                <option value="image/jpeg">JPG</option>
+                <option value="image/png">PNG</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- 패널 3: AI 누끼 옵션 -->
+          <div id="panel-remover" class="tool-panel hidden space-y-4">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">AI Background Cutout</h3>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              검증된 On-Device AI 모델(<code class="text-cyan-400">@imgly</code>)을 사용해 브라우저 메모리에서 고해상도 투명 배경 누끼를 추출합니다.
+            </p>
+            <button id="runRemoverBtn" class="w-full py-2.5 bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs rounded-lg shadow-lg transition">
+              ✂️ AI 배경 제거 실행
+            </button>
+          </div>
+
+          <!-- 패널 4: 파비콘 옵션 -->
+          <div id="panel-favicon" class="tool-panel hidden space-y-4">
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">Favicon Generator</h3>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              표준 웹/앱 아이콘 6종(16x16 ~ 512x512)이 자동 생성되었습니다. 각 카드의 개별 저장 버튼을 누르세요.
+            </p>
+          </div>
+        </div>
+
+        <!-- 하단 공통 액션 버튼 -->
+        <div class="space-y-2 pt-4 border-t border-slate-800 mt-4">
+          <button id="copyClipboardBtn" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold border border-slate-700 transition flex items-center justify-center gap-1.5">
+            📋 클립보드 복사 (Ctrl+C)
+          </button>
+          <button id="saveFileBtn" class="w-full py-2.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-lg">
+            💾 로컬 파일로 저장 (Ctrl+S)
+          </button>
+        </div>
+
+      </aside>
+    </div>
+
+    <!-- AI 로딩 오버레이 -->
+    <div id="loadingOverlay" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-sm z-50 flex flex-col items-center justify-center p-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-6 max-w-xs w-full text-center shadow-2xl flex flex-col items-center">
+        <div class="w-10 h-10 border-4 border-cyan-500/20 border-t-cyan-400 rounded-full animate-spin mb-3"></div>
+        <h3 id="loadingStatusText" class="text-sm font-semibold text-slate-100 mb-1">AI 모델 메모리 로드 중...</h3>
+        <p class="text-[11px] text-slate-400 mb-4">100% 로컬 디바이스 연산 중</p>
+        <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+          <div id="progressBar" class="bg-cyan-400 h-full w-1/4 transition-all duration-500"></div>
+        </div>
+      </div>
+    </div>
+
+  </main>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
