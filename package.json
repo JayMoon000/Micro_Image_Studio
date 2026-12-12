@@ -1,7 +1,9 @@
 {
-  "name": "micro-image-studio",
+  "name": "tl-image",
+  "productName": "TL Image",
+  "description": "TL Image v2.0.0 — by ToolLab (toollab.org)",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

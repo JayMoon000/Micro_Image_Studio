@@ -2,9 +2,10 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 // ----------------------------------------------------
-// 0. 상수 및 전역 상태 선언
+// 0. 상수 및 전역 상태 선언 (단일 작업 이미지 파이프라인)
 // ----------------------------------------------------
 const FAVICON_SIZES = [
   { name: "favicon-16x16.png", size: 16, desc: "Browser tab" },
@@ -18,14 +19,40 @@ const FAVICON_SIZES = [
 type TabType = "viewer" | "paint" | "resizer" | "compressor" | "remover" | "favicon";
 type PaintTool = "pen" | "line" | "arrow" | "rect" | "circle" | "text" | "mosaic" | "crop";
 
-let currentTab: TabType = "viewer";
-let originalImg: HTMLImageElement | null = null;
-let originalFileBlob: Blob | null = null;
-let originalFileSize = 0;
-let aspectRatio = 1;
+interface WorkingImageState {
+  img: HTMLImageElement;
+  blob: Blob;
+  url: string;
+  mimeType: string;
+  quality: number;
+  hasAlpha: boolean;
+  isCutout: boolean;
+  stageLabel: string;
+}
 
+interface PaintHistoryEntry {
+  marking: ImageData;
+  hasMarkings: boolean;
+  workingSnapshot: WorkingImageState;
+}
+
+let currentTab: TabType = "viewer";
+
+// 원본(되돌리기용) vs 현재 활성 작업 이미지(파이프라인 단일 기준)
+let sourceImage: WorkingImageState | null = null;
+let workingImage: WorkingImageState | null = null;
+let aspectRatio = 1;
+let sessionObjectUrls: string[] = [];
+
+// 단계별 임시 결과 및 변경 추적
 let compressedBlob: Blob | null = null;
+let compressedForKey = "";
 let removedBgBlob: Blob | null = null;
+let removerInputUrl: string | null = null;
+let resizerDirty = false;
+let compressorDirty = false;
+let compressorRequestToken = 0;
+let workingUpdateToken = 0;
 
 // ACDSee 뷰어용 플레이리스트 상태
 interface ViewerItem {
@@ -37,15 +64,16 @@ let viewerList: ViewerItem[] = [];
 let viewerIdx = 0;
 let isViewerZoomed = false;
 let isViewerWheelThrottled = false;
+let navigateToken = 0;
 
-// 그림판 상태
+// 그림판 상태 (별도 마킹 레이어)
 let currentPaintTool: PaintTool = "pen";
 let paintColor = "#ef4444";
 let paintStroke = 4;
 let isDrawing = false;
 let startX = 0;
 let startY = 0;
-let paintHistory: ImageData[] = [];
+let paintHistory: PaintHistoryEntry[] = [];
 let snapshotBeforeDrag: ImageData | null = null;
 
 // DOM 참조
@@ -66,11 +94,16 @@ const prevImgBtn = document.getElementById("prevImgBtn")!;
 const nextImgBtn = document.getElementById("nextImgBtn")!;
 const sendToPaintBtn = document.getElementById("sendToPaintBtn")!;
 
-// 그림판 DOM
+// 그림판 DOM (2-Layer: 베이스 캔버스 + 마킹 캔버스)
+const paintViewport = document.getElementById("paintViewport")!;
+const paintStageWrapper = document.getElementById("paintStageWrapper")!;
+const paintBaseCanvas = document.getElementById("paintBaseCanvas") as HTMLCanvasElement;
+const paintBaseCtx = paintBaseCanvas.getContext("2d", { willReadFrequently: true })!;
 const paintCanvas = document.getElementById("paintCanvas") as HTMLCanvasElement;
 paintCanvas.style.touchAction = "none";
 paintCanvas.setAttribute("draggable", "false");
 const paintCtx = paintCanvas.getContext("2d", { willReadFrequently: true })!;
+const paintStageBadge = document.getElementById("paintStageBadge")!;
 const paintResInfo = document.getElementById("paintResInfo")!;
 const textInputWrap = document.getElementById("textInputWrap")!;
 const paintTextInput = document.getElementById("paintTextInput") as HTMLInputElement;
@@ -78,6 +111,7 @@ const customColorPicker = document.getElementById("customColorPicker") as HTMLIn
 const strokeRange = document.getElementById("strokeRange") as HTMLInputElement;
 const strokeVal = document.getElementById("strokeVal")!;
 const paintUndoBtn = document.getElementById("paintUndoBtn")!;
+const paintClearMarkingsBtn = document.getElementById("paintClearMarkingsBtn")!;
 const paintResetBtn = document.getElementById("paintResetBtn")!;
 const applyPaintToOrigBtn = document.getElementById("applyPaintToOrigBtn")!;
 
@@ -87,19 +121,26 @@ const heightInput = document.getElementById("heightInput") as HTMLInputElement;
 const lockAspect = document.getElementById("lockAspect") as HTMLInputElement;
 const resizerCanvas = document.getElementById("resizerCanvas") as HTMLCanvasElement;
 const resStats = document.getElementById("resStats")!;
+const applyResizerBtn = document.getElementById("applyResizerBtn")!;
+const sendResizerToPaintBtn = document.getElementById("sendResizerToPaintBtn")!;
 
 const qualityRange = document.getElementById("qualityRange") as HTMLInputElement;
 const qualityVal = document.getElementById("qualityVal")!;
 const formatSelect = document.getElementById("formatSelect") as HTMLSelectElement;
+const origSizeText = document.getElementById("origSizeText")!;
 const compOrigImg = document.getElementById("compOrigImg") as HTMLImageElement;
 const compResultImg = document.getElementById("compResultImg") as HTMLImageElement;
 const compSizeText = document.getElementById("compSizeText")!;
 const savedPctText = document.getElementById("savedPctText")!;
+const applyCompressorBtn = document.getElementById("applyCompressorBtn")!;
+const sendCompressorToPaintBtn = document.getElementById("sendCompressorToPaintBtn")!;
 
 const remOrigImg = document.getElementById("remOrigImg") as HTMLImageElement;
 const remResultImg = document.getElementById("remResultImg") as HTMLImageElement;
 const remPlaceholder = document.getElementById("remPlaceholder")!;
 const runRemoverBtn = document.getElementById("runRemoverBtn")!;
+const remSyncNotice = document.getElementById("remSyncNotice")!;
+const sendRemoverToPaintBtn = document.getElementById("sendRemoverToPaintBtn")!;
 const loadingOverlay = document.getElementById("loadingOverlay")!;
 const loadingStatusText = document.getElementById("loadingStatusText")!;
 const progressBar = document.getElementById("progressBar")!;
@@ -111,22 +152,548 @@ const saveFileBtn = document.getElementById("saveFileBtn")!;
 const copyClipboardBtn = document.getElementById("copyClipboardBtn")!;
 
 // ----------------------------------------------------
-// 1. 탭 전환
+// 0-1. 공통 유틸 & 작업 이미지 파이프라인 핵심 헬퍼
+// ----------------------------------------------------
+function registerSessionUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob);
+  sessionObjectUrls.push(url);
+  return url;
+}
+
+function revokeSessionUrls() {
+  for (const url of sessionObjectUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch { }
+  }
+  sessionObjectUrls = [];
+}
+
+function loadImageFromUrl(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = (err) => reject(err);
+    img.src = url;
+  });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality?: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+  });
+}
+
+function getExtensionForMime(mimeType: string): string {
+  if (mimeType === "image/webp") return "webp";
+  if (mimeType === "image/jpeg") return "jpg";
+  return "png";
+}
+
+function hasMarkings(): boolean {
+  return paintHistory.length > 0 && paintHistory[paintHistory.length - 1].hasMarkings;
+}
+
+function formatFileSizeKB(bytes: number): string {
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function flashButtonLabel(btn: HTMLElement, tempText: string, durationMs = 1400) {
+  const original = btn.dataset.origLabel || btn.innerText;
+  btn.dataset.origLabel = original;
+  btn.innerText = tempText;
+  setTimeout(() => {
+    btn.innerText = original;
+  }, durationMs);
+}
+
+/**
+ * [현재 작업 이미지] + [마킹 캔버스 레이어]를 하나의 오프스크린 캔버스로 병합한다.
+ * - fillOpaqueBackground === true (JPEG 출력 등)일 때만 흰 배경을 채우며,
+ *   기본값(false)에서는 투명 배경(알파 채널)을 그대로 유지한다.
+ */
+function createFlattenedCanvas(fillOpaqueBackground = false): HTMLCanvasElement | null {
+  if (!workingImage) return null;
+  const w = workingImage.img.width;
+  const h = workingImage.img.height;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d")!;
+  ctx.clearRect(0, 0, w, h);
+
+  if (fillOpaqueBackground) {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  ctx.drawImage(workingImage.img, 0, 0, w, h);
+  if (hasMarkings() && paintCanvas.width > 0 && paintCanvas.height > 0) {
+    ctx.drawImage(paintCanvas, 0, 0, w, h);
+  }
+  return canvas;
+}
+
+/**
+ * 병합된 결과물을 Blob으로 출력한다.
+ * - 누끼(배경 제거) 적용본이나 알파 보존이 필요한 경우 기본적으로 PNG(또는 WebP)로 출력해 알파 채널을 보호한다.
+ */
+async function flattenWorkingAndMarkings(options?: {
+  forcePng?: boolean;
+  mimeType?: string;
+  quality?: number;
+}): Promise<{ blob: Blob; mimeType: string } | null> {
+  if (!workingImage) return null;
+
+  let targetMime = options?.forcePng
+    ? "image/png"
+    : options?.mimeType ||
+      (workingImage.isCutout && workingImage.mimeType !== "image/webp"
+        ? "image/png"
+        : workingImage.mimeType === "image/jpeg" || workingImage.mimeType === "image/webp" || workingImage.mimeType === "image/png"
+          ? workingImage.mimeType
+          : "image/png");
+
+  // 투명 누끼 보호: 명시적 JPEG 요청이 아닌 한 알파 지원 포맷 유지
+  if (workingImage.isCutout && targetMime === "image/jpeg" && !options?.mimeType) {
+    targetMime = "image/png";
+  }
+
+  const quality = options?.quality ?? workingImage.quality;
+  const fillOpaque = targetMime === "image/jpeg";
+  const flatCanvas = createFlattenedCanvas(fillOpaque);
+  if (!flatCanvas) return null;
+
+  const blob = await canvasToBlob(flatCanvas, targetMime, targetMime === "image/png" ? undefined : quality);
+  if (!blob) return null;
+  return { blob, mimeType: targetMime };
+}
+
+/**
+ * 현재 활성 작업 이미지(workingImage)를 갱신하고,
+ * 그림판 베이스 캔버스 및 마킹 캔버스 해상도/좌표 매핑을 자동 동기화한다.
+ */
+async function setWorkingImageFromBlob(
+  blob: Blob,
+  opts: {
+    stageLabel: string;
+    mimeType?: string;
+    quality?: number;
+    hasAlpha?: boolean;
+    isCutout?: boolean;
+    preserveMarkings?: boolean;
+  }
+): Promise<WorkingImageState | null> {
+  const token = ++workingUpdateToken;
+  const mimeType = opts.mimeType || blob.type || "image/png";
+  const normalizedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
+  const url = registerSessionUrl(normalizedBlob);
+  const img = await loadImageFromUrl(url);
+  if (token !== workingUpdateToken) return null;
+
+  const nextState: WorkingImageState = {
+    img,
+    blob: normalizedBlob,
+    url,
+    mimeType,
+    quality: opts.quality ?? 0.92,
+    hasAlpha: opts.hasAlpha ?? (mimeType === "image/png" || mimeType === "image/webp" || mimeType === "image/gif"),
+    isCutout: opts.isCutout ?? false,
+    stageLabel: opts.stageLabel,
+  };
+
+  applyWorkingImageState(nextState, opts.preserveMarkings ?? true);
+  return nextState;
+}
+
+function applyWorkingImageState(state: WorkingImageState, preserveMarkings: boolean) {
+  workingImage = state;
+  aspectRatio = state.img.width / state.img.height;
+
+  // 베이스 캔버스 및 마킹 캔버스 픽셀 해상도 동기화
+  syncPaintLayersWithWorkingImage(preserveMarkings);
+
+  // 뷰어 표시 갱신 (마킹이 없으면 작업 이미지를 직접 표시)
+  syncViewerPreview();
+}
+
+function updatePaintHeaderBadges() {
+  if (!workingImage) return;
+  const w = workingImage.img.width;
+  const h = workingImage.img.height;
+  paintResInfo.innerText = `${w} x ${h} px`;
+
+  const alphaTag = workingImage.isCutout ? " · 투명 PNG" : "";
+  paintStageBadge.innerText = `베이스: ${workingImage.stageLabel}${alphaTag}`;
+}
+
+/**
+ * 베이스 이미지 해상도에 맞춰 paintBaseCanvas & paintCanvas의 실제 픽셀 크기(width/height)와
+ * 화면 표시 크기(CSS width/height)를 동기화한다.
+ */
+function syncPaintLayersWithWorkingImage(preserveMarkings: boolean) {
+  if (!workingImage) return;
+
+  const newW = workingImage.img.width;
+  const newH = workingImage.img.height;
+  const prevHasMarkings = preserveMarkings && hasMarkings() && paintCanvas.width > 0 && paintCanvas.height > 0;
+
+  let prevMarkingSnapshot: HTMLCanvasElement | null = null;
+  if (prevHasMarkings) {
+    prevMarkingSnapshot = document.createElement("canvas");
+    prevMarkingSnapshot.width = paintCanvas.width;
+    prevMarkingSnapshot.height = paintCanvas.height;
+    prevMarkingSnapshot.getContext("2d")!.drawImage(paintCanvas, 0, 0);
+  }
+
+  // 1) 베이스 캔버스 갱신 (투명 배경 유지)
+  paintBaseCanvas.width = newW;
+  paintBaseCanvas.height = newH;
+  paintBaseCtx.clearRect(0, 0, newW, newH);
+  paintBaseCtx.drawImage(workingImage.img, 0, 0, newW, newH);
+
+  // 2) 마킹 캔버스 픽셀 크기 동기화
+  paintCanvas.width = newW;
+  paintCanvas.height = newH;
+  paintCtx.clearRect(0, 0, newW, newH);
+
+  if (prevMarkingSnapshot) {
+    // 리사이즈 등으로 해상도가 바뀐 경우 기존 마킹을 새 해상도에 비례 매핑
+    paintCtx.drawImage(prevMarkingSnapshot, 0, 0, newW, newH);
+  }
+
+  // 히스토리 동기화
+  try {
+    const markingData = paintCtx.getImageData(0, 0, newW, newH);
+    if (prevMarkingSnapshot) {
+      pushPaintHistory(true, workingImage);
+    } else {
+      paintHistory = [
+        {
+          marking: markingData,
+          hasMarkings: false,
+          workingSnapshot: workingImage,
+        },
+      ];
+    }
+  } catch (err) {
+    console.error("마킹 캔버스 동기화 실패:", err);
+    paintHistory = [];
+  }
+
+  updatePaintHeaderBadges();
+  syncPaintStageLayout();
+  requestAnimationFrame(syncPaintStageLayout);
+}
+
+/**
+ * 그림판 뷰포트 Zoom / Pan 엔진.
+ * - paintStageWrapper 는 항상 "이미지 실제 픽셀 크기(CSS px)"로 두고,
+ *   transform: translate(panX, panY) scale(paintZoom) (origin 0 0) 으로만 확대/이동한다.
+ * - 마킹 좌표는 canvas.getBoundingClientRect()(변환 반영된 실제 화면 영역)로 역산하므로
+ *   어떤 배율/이동 상태에서도 포인터와 1:1 일치한다.
+ * - 저장/복사/병합은 캔버스 내부 픽셀(원본 해상도)만 사용하므로 Zoom 과 무관하다.
+ */
+const PAINT_ZOOM_MIN = 0.1;
+const PAINT_ZOOM_MAX = 5;
+const PAINT_ZOOM_STEP = 1.25;
+let paintZoom = 1;
+let paintPanX = 0;
+let paintPanY = 0;
+let paintFitMode = true;
+let paintLayoutW = 0;
+let paintLayoutH = 0;
+let isSpaceDown = false;
+let isPanning = false;
+let panPointerId = -1;
+let panLastX = 0;
+let panLastY = 0;
+
+const paintZoomOutBtn = document.getElementById("paintZoomOutBtn")!;
+const paintZoomInBtn = document.getElementById("paintZoomInBtn")!;
+const paintZoomFitBtn = document.getElementById("paintZoomFitBtn")!;
+
+function getPaintFitScale(w: number, h: number) {
+  const style = getComputedStyle(paintViewport);
+  const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  const availW = Math.max(1, paintViewport.clientWidth - padX);
+  const availH = Math.max(1, paintViewport.clientHeight - padY);
+  return Math.min(availW / w, availH / h, 1);
+}
+
+function clampPaintPan() {
+  const vw = paintViewport.clientWidth;
+  const vh = paintViewport.clientHeight;
+  const sw = paintLayoutW * paintZoom;
+  const sh = paintLayoutH * paintZoom;
+  const margin = 48; // 최소한 이만큼은 화면에 이미지가 남도록
+  if (sw <= vw) {
+    paintPanX = (vw - sw) / 2;
+  } else {
+    paintPanX = Math.min(margin, Math.max(vw - sw - margin, paintPanX));
+  }
+  if (sh <= vh) {
+    paintPanY = (vh - sh) / 2;
+  } else {
+    paintPanY = Math.min(margin, Math.max(vh - sh - margin, paintPanY));
+  }
+}
+
+function applyPaintTransform() {
+  clampPaintPan();
+  paintStageWrapper.style.transform = `translate(${paintPanX}px, ${paintPanY}px) scale(${paintZoom})`;
+  const pixelated = paintZoom >= 2 ? "pixelated" : "auto";
+  paintBaseCanvas.style.imageRendering = pixelated;
+  paintCanvas.style.imageRendering = pixelated;
+  const pct = Math.round(paintZoom * 100);
+  paintZoomFitBtn.innerText = paintFitMode ? `맞춤 ${pct}%` : `${pct}%`;
+}
+
+function fitPaintToViewport() {
+  if (paintLayoutW <= 0 || paintLayoutH <= 0) return;
+  paintFitMode = true;
+  paintZoom = getPaintFitScale(paintLayoutW, paintLayoutH);
+  paintPanX = 0;
+  paintPanY = 0;
+  applyPaintTransform();
+}
+
+/** (cx, cy) = 뷰포트 좌측 상단 기준 좌표(px). 해당 지점이 고정되도록 배율을 변경한다. */
+function zoomPaintAt(newZoom: number, cx: number, cy: number) {
+  if (paintLayoutW <= 0 || paintLayoutH <= 0) return;
+  const fit = getPaintFitScale(paintLayoutW, paintLayoutH);
+  const minZoom = Math.min(PAINT_ZOOM_MIN, fit);
+  const z = Math.max(minZoom, Math.min(PAINT_ZOOM_MAX, newZoom));
+  if (z === paintZoom) return;
+  const ratio = z / paintZoom;
+  paintPanX = cx - (cx - paintPanX) * ratio;
+  paintPanY = cy - (cy - paintPanY) * ratio;
+  paintZoom = z;
+  paintFitMode = Math.abs(z - fit) < 1e-6;
+  applyPaintTransform();
+}
+
+function zoomPaintByFactor(factor: number, clientX?: number, clientY?: number) {
+  const r = paintViewport.getBoundingClientRect();
+  const cx = clientX === undefined ? paintViewport.clientWidth / 2 : clientX - r.left - paintViewport.clientLeft;
+  const cy = clientY === undefined ? paintViewport.clientHeight / 2 : clientY - r.top - paintViewport.clientTop;
+  zoomPaintAt(paintZoom * factor, cx, cy);
+}
+
+function syncPaintStageLayout() {
+  if (!workingImage) return;
+  const w = paintCanvas.width || workingImage.img.width;
+  const h = paintCanvas.height || workingImage.img.height;
+  if (w <= 0 || h <= 0) return;
+  if (paintViewport.clientWidth <= 0 || paintViewport.clientHeight <= 0) return;
+
+  const sizeChanged = w !== paintLayoutW || h !== paintLayoutH;
+  paintLayoutW = w;
+  paintLayoutH = h;
+  paintStageWrapper.style.width = `${w}px`;
+  paintStageWrapper.style.height = `${h}px`;
+
+  if (sizeChanged || paintFitMode) {
+    fitPaintToViewport();
+  } else {
+    // 사용자가 배율을 지정한 상태: 배율은 유지하고 최소 배율/이동 범위만 재검증
+    const fit = getPaintFitScale(w, h);
+    paintZoom = Math.max(Math.min(PAINT_ZOOM_MIN, fit), paintZoom);
+    applyPaintTransform();
+  }
+}
+
+if (typeof ResizeObserver !== "undefined") {
+  const paintViewportObserver = new ResizeObserver(() => {
+    if (currentTab === "paint") {
+      syncPaintStageLayout();
+    }
+  });
+  paintViewportObserver.observe(paintViewport);
+}
+window.addEventListener("resize", () => {
+  if (currentTab === "paint") syncPaintStageLayout();
+});
+
+// 마우스 휠 줌 (커서 위치 기준)
+paintViewport.addEventListener(
+  "wheel",
+  (e: WheelEvent) => {
+    if (!workingImage) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    const delta = Math.max(-300, Math.min(300, e.deltaY * unit));
+    zoomPaintByFactor(Math.exp(-delta * 0.0015), e.clientX, e.clientY);
+  },
+  { passive: false }
+);
+
+paintZoomInBtn.addEventListener("click", () => zoomPaintByFactor(PAINT_ZOOM_STEP));
+paintZoomOutBtn.addEventListener("click", () => zoomPaintByFactor(1 / PAINT_ZOOM_STEP));
+paintZoomFitBtn.addEventListener("click", () => fitPaintToViewport());
+
+// 화면 이동 (Space + 드래그 / 휠 버튼 드래그)
+function updatePanCursor() {
+  paintViewport.classList.toggle("paint-pan-ready", isSpaceDown && !isPanning);
+  paintViewport.classList.toggle("paint-panning", isPanning);
+}
+
+paintViewport.addEventListener("mousedown", (e: MouseEvent) => {
+  if (e.button === 1) e.preventDefault(); // 휠 버튼 오토스크롤 방지
+});
+paintViewport.addEventListener("auxclick", (e: MouseEvent) => {
+  if (e.button === 1) e.preventDefault();
+});
+
+paintViewport.addEventListener("pointerdown", (e: PointerEvent) => {
+  if (!workingImage || isDrawing || isPanning) return;
+  const wantPan = e.button === 1 || (e.button === 0 && isSpaceDown);
+  if (!wantPan) return;
+  e.preventDefault();
+  isPanning = true;
+  panPointerId = e.pointerId;
+  panLastX = e.clientX;
+  panLastY = e.clientY;
+  try {
+    paintViewport.setPointerCapture(e.pointerId);
+  } catch { }
+  updatePanCursor();
+});
+
+paintViewport.addEventListener("pointermove", (e: PointerEvent) => {
+  if (!isPanning || e.pointerId !== panPointerId) return;
+  e.preventDefault();
+  paintPanX += e.clientX - panLastX;
+  paintPanY += e.clientY - panLastY;
+  panLastX = e.clientX;
+  panLastY = e.clientY;
+  applyPaintTransform();
+});
+
+function endPaintPan(e: PointerEvent) {
+  if (!isPanning || e.pointerId !== panPointerId) return;
+  isPanning = false;
+  panPointerId = -1;
+  try {
+    paintViewport.releasePointerCapture(e.pointerId);
+  } catch { }
+  updatePanCursor();
+}
+paintViewport.addEventListener("pointerup", endPaintPan);
+paintViewport.addEventListener("pointercancel", endPaintPan);
+
+function isTypingTarget(el: EventTarget | null) {
+  const tag = (el as HTMLElement | null)?.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (el as HTMLElement | null)?.isContentEditable === true;
+}
+
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+  if (currentTab !== "paint" || !workingImage) return;
+
+  // 줌 단축키: Ctrl + (+ / - / 0)
+  if (e.ctrlKey && !e.altKey) {
+    const k = e.key;
+    const c = e.code;
+    if (k === "+" || k === "=" || c === "NumpadAdd" || c === "Equal") {
+      e.preventDefault();
+      zoomPaintByFactor(PAINT_ZOOM_STEP);
+      return;
+    }
+    if (k === "-" || k === "_" || c === "NumpadSubtract" || c === "Minus") {
+      e.preventDefault();
+      zoomPaintByFactor(1 / PAINT_ZOOM_STEP);
+      return;
+    }
+    if (k === "0" || c === "Digit0" || c === "Numpad0") {
+      e.preventDefault();
+      fitPaintToViewport();
+      return;
+    }
+  }
+
+  if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !isTypingTarget(e.target)) {
+    e.preventDefault(); // 버튼 활성화 / 스크롤 방지
+    if (!isSpaceDown) {
+      isSpaceDown = true;
+      updatePanCursor();
+    }
+  }
+});
+
+window.addEventListener("keyup", (e: KeyboardEvent) => {
+  if (e.code !== "Space") return;
+  if (currentTab === "paint" && !isTypingTarget(e.target)) e.preventDefault();
+  if (isSpaceDown) {
+    isSpaceDown = false;
+    updatePanCursor();
+  }
+});
+
+window.addEventListener("blur", () => {
+  isSpaceDown = false;
+  updatePanCursor();
+});
+
+async function syncViewerPreview() {
+  if (!workingImage) return;
+  viewerRes.innerText = `${workingImage.img.width} x ${workingImage.img.height} px`;
+
+  if (hasMarkings()) {
+    const flat = await flattenWorkingAndMarkings({ forcePng: true });
+    if (flat) {
+      viewerImg.src = registerSessionUrl(flat.blob);
+      return;
+    }
+  }
+  viewerImg.src = workingImage.url;
+}
+
+// 상단 메뉴 바 마우스 휠 가로 스크롤 지원
+const topNavBar = document.getElementById("topNavBar");
+if (topNavBar) {
+  topNavBar.addEventListener(
+    "wheel",
+    (e: WheelEvent) => {
+      if (topNavBar.scrollWidth <= topNavBar.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        topNavBar.scrollLeft += e.deltaY;
+      }
+    },
+    { passive: false }
+  );
+}
+
+// ----------------------------------------------------
+// 1. 탭 전환 (리사이즈/압축 변경분 자동 연계 지원)
 // ----------------------------------------------------
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = (btn as HTMLElement).dataset.tab as TabType;
-    switchTab(tab);
+    void switchTab(tab);
   });
 });
 
-function switchTab(tab: TabType) {
+async function switchTab(tab: TabType) {
+  const prevTab = currentTab;
+
+  // 리사이저/압축기에서 옵션을 조정한 뒤 다른 편집 탭으로 이동하면 작업 이미지에 자동 반영
+  if (workingImage && prevTab !== tab) {
+    if (prevTab === "resizer" && resizerDirty && (tab === "paint" || tab === "compressor" || tab === "remover" || tab === "favicon")) {
+      await commitResizerToWorkingImage();
+    } else if (prevTab === "compressor" && compressorDirty && tab === "paint") {
+      await commitCompressorToWorkingImage();
+    }
+  }
+
   currentTab = tab;
   document.querySelectorAll(".tab-btn").forEach((b) => {
     const isTarget = (b as HTMLElement).dataset.tab === tab;
     b.className = isTarget
-      ? "tab-btn px-2.5 py-1.5 rounded-lg text-xs font-bold bg-cyan-950 text-cyan-400 border border-cyan-800 transition"
-      : "tab-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition";
+      ? "tab-btn tl-tab-active inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2.5 py-1.5 rounded-md text-xs"
+      : "tab-btn tl-tab-inactive inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2.5 py-1.5 rounded-md text-xs";
   });
 
   document.querySelectorAll(".tool-view").forEach((v) => {
@@ -142,24 +709,58 @@ function switchTab(tab: TabType) {
   }
   document.getElementById(`panel-${tab}`)?.classList.remove("hidden");
 
-  // 탭 전환 시에만 필요한 탭 동기화 (뷰어 스크롤 렉 방지 Lazy Update)
-  if (originalImg) {
-    if (tab === "paint") {
-      initPaintCanvas(originalImg);
-    } else if (tab === "resizer") {
-      widthInput.value = String(originalImg.width);
-      heightInput.value = String(originalImg.height);
-      renderResizer();
-    } else if (tab === "compressor") {
-      compOrigImg.src = viewerImg.src;
-      runCompressor();
-    } else if (tab === "remover") {
-      remOrigImg.src = viewerImg.src;
+  if (workingImage) {
+    await syncActiveTabView(tab);
+  }
+}
+
+async function syncActiveTabView(tab: TabType) {
+  if (!workingImage) return;
+
+  if (tab === "viewer") {
+    await syncViewerPreview();
+  } else if (tab === "paint") {
+    // 기존 마킹을 유지하면서 베이스 캔버스/레이아웃만 최신 상태로 동기화
+    if (paintBaseCanvas.width !== workingImage.img.width || paintBaseCanvas.height !== workingImage.img.height) {
+      syncPaintLayersWithWorkingImage(true);
+    } else {
+      paintBaseCtx.clearRect(0, 0, workingImage.img.width, workingImage.img.height);
+      paintBaseCtx.drawImage(workingImage.img, 0, 0);
+      updatePaintHeaderBadges();
+    }
+    syncPaintStageLayout();
+    requestAnimationFrame(syncPaintStageLayout);
+  } else if (tab === "resizer") {
+    widthInput.value = String(workingImage.img.width);
+    heightInput.value = String(workingImage.img.height);
+    resizerDirty = false;
+    renderResizer();
+  } else if (tab === "compressor") {
+    compressorDirty = false;
+    if (hasMarkings()) {
+      const flat = await flattenWorkingAndMarkings({ forcePng: true });
+      compOrigImg.src = flat ? registerSessionUrl(flat.blob) : workingImage.url;
+      origSizeText.innerText = formatFileSizeKB(flat ? flat.blob.size : workingImage.blob.size);
+    } else {
+      compOrigImg.src = workingImage.url;
+      origSizeText.innerText = formatFileSizeKB(workingImage.blob.size);
+    }
+    await runCompressor();
+  } else if (tab === "remover") {
+    remOrigImg.src = removerInputUrl || workingImage.url;
+    if (removedBgBlob) {
+      remPlaceholder.classList.add("hidden");
+      remResultImg.classList.remove("hidden");
+      remSyncNotice.classList.remove("hidden");
+      sendRemoverToPaintBtn.classList.remove("hidden");
+    } else {
       remResultImg.classList.add("hidden");
       remPlaceholder.classList.remove("hidden");
-    } else if (tab === "favicon") {
-      generateFavicons(originalImg);
+      remSyncNotice.classList.add("hidden");
+      sendRemoverToPaintBtn.classList.add("hidden");
     }
+  } else if (tab === "favicon") {
+    generateFavicons();
   }
 }
 
@@ -202,7 +803,7 @@ async function loadSingleFileAndScanFolder(selectedPath: string, autoSwitchToVie
       const foundIdx = siblingPaths.findIndex((p) => p.replace(/\\/g, "/").toLowerCase() === normSelected);
       viewerIdx = foundIdx >= 0 ? foundIdx : 0;
 
-      if (autoSwitchToViewer) switchTab("viewer");
+      if (autoSwitchToViewer) await switchTab("viewer");
       await navigateViewer(0);
       return;
     }
@@ -213,8 +814,8 @@ async function loadSingleFileAndScanFolder(selectedPath: string, autoSwitchToVie
   const res = await fetch(convertFileSrc(selectedPath));
   const blob = await res.blob();
   const name = selectedPath.split(/[\\/]/).pop() || "image.png";
-  if (autoSwitchToViewer) switchTab("viewer");
-  loadFromBlob(blob, name, true);
+  if (autoSwitchToViewer) await switchTab("viewer");
+  await loadFromBlob(blob, name, true);
 }
 
 async function navigateViewer(delta: number) {
@@ -230,20 +831,21 @@ async function navigateViewer(delta: number) {
   activeWorkspace.classList.remove("hidden");
 
   if (item.path) {
-    const srcUrl = convertFileSrc(item.path);
-    const img = new Image();
-    img.onload = () => {
-      viewerImg.src = srcUrl;
-      viewerRes.innerText = `${img.width} x ${img.height} px`;
-      originalImg = img;
-      aspectRatio = img.width / img.height;
-    };
-    img.src = srcUrl;
-
+    // asset:// 이미지를 직접 <img>로 쓰면 cross-origin 이라 canvas 가 taint 되어
+    // getImageData/toBlob 이 SecurityError 를 던진다(그림판 먹통의 원인).
+    // fetch 로 Blob 을 받아 동일 출처 blob: URL 로 로드해 taint 를 방지한다.
+    const token = ++navigateToken;
     preloadSiblingImages(viewerIdx);
+    try {
+      const blob = await item.loadBlob();
+      if (token !== navigateToken) return; // 더 최신 탐색이 있으면 폐기
+      await loadFromBlob(blob, item.name, false);
+    } catch (err) {
+      console.error("이미지 로드 실패:", err);
+    }
   } else {
     const blob = await item.loadBlob();
-    loadFromBlob(blob, item.name, false);
+    await loadFromBlob(blob, item.name, false);
   }
 }
 
@@ -254,7 +856,7 @@ viewerStage.addEventListener(
     if (viewerList.length <= 1 || isViewerWheelThrottled) return;
 
     isViewerWheelThrottled = true;
-    navigateViewer(e.deltaY > 0 ? 1 : -1);
+    void navigateViewer(e.deltaY > 0 ? 1 : -1);
 
     setTimeout(() => {
       isViewerWheelThrottled = false;
@@ -268,28 +870,27 @@ viewerStage.addEventListener("dblclick", () => {
   viewerImg.style.transform = isViewerZoomed ? "scale(1.85)" : "scale(1)";
 });
 
-prevImgBtn.addEventListener("click", () => navigateViewer(-1));
-nextImgBtn.addEventListener("click", () => navigateViewer(1));
+prevImgBtn.addEventListener("click", () => void navigateViewer(-1));
+nextImgBtn.addEventListener("click", () => void navigateViewer(1));
 sendToPaintBtn.addEventListener("click", () => {
-  if (originalImg) initPaintCanvas(originalImg);
-  switchTab("paint");
+  void switchTab("paint");
 });
 
 // ----------------------------------------------------
-// 3. 그림판 어노테이션 & 편집기 로직
+// 3. 그림판 어노테이션 & 편집기 로직 (2-Layer 마킹 레이어)
 // ----------------------------------------------------
-function initPaintCanvas(img: HTMLImageElement) {
-  paintCanvas.width = img.width;
-  paintCanvas.height = img.height;
-  paintCtx.clearRect(0, 0, img.width, img.height);
-  paintCtx.drawImage(img, 0, 0);
-  paintHistory = [paintCtx.getImageData(0, 0, img.width, img.height)];
-  paintResInfo.innerText = `${img.width} x ${img.height} px`;
-}
-
-function pushPaintHistory() {
-  if (paintHistory.length >= 20) paintHistory.shift();
-  paintHistory.push(paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height));
+function pushPaintHistory(marked: boolean, workingSnap: WorkingImageState | null = workingImage) {
+  if (!workingSnap || paintCanvas.width <= 0 || paintCanvas.height <= 0) return;
+  try {
+    if (paintHistory.length >= 25) paintHistory.shift();
+    paintHistory.push({
+      marking: paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height),
+      hasMarkings: marked,
+      workingSnapshot: workingSnap,
+    });
+  } catch (err) {
+    console.error("히스토리 저장 실패:", err);
+  }
 }
 
 document.querySelectorAll(".ptool-btn").forEach((btn) => {
@@ -298,8 +899,8 @@ document.querySelectorAll(".ptool-btn").forEach((btn) => {
     document.querySelectorAll(".ptool-btn").forEach((b) => {
       const active = (b as HTMLElement).dataset.ptool === currentPaintTool;
       b.className = active
-        ? "ptool-btn py-1.5 px-2 bg-cyan-950 text-cyan-400 border border-cyan-800 rounded font-bold text-left"
-        : "ptool-btn py-1.5 px-2 bg-slate-950 text-slate-300 border border-slate-800 rounded text-left";
+        ? "ptool-btn tl-tool-active py-1.5 px-2 rounded-md text-left"
+        : "ptool-btn tl-tool-inactive py-1.5 px-2 rounded-md text-left";
     });
     textInputWrap.classList.toggle("hidden", currentPaintTool !== "text");
   });
@@ -309,8 +910,8 @@ document.querySelectorAll(".pcolor-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     paintColor = (btn as HTMLElement).dataset.color || "#ef4444";
     customColorPicker.value = paintColor;
-    document.querySelectorAll(".pcolor-btn").forEach((b) => b.classList.remove("ring-2", "ring-white"));
-    btn.classList.add("ring-2", "ring-white");
+    document.querySelectorAll(".pcolor-btn").forEach((b) => b.classList.remove("is-selected"));
+    btn.classList.add("is-selected");
   });
 });
 
@@ -319,7 +920,7 @@ customColorPicker.addEventListener("input", () => {
 });
 
 strokeRange.addEventListener("input", () => {
-  paintStroke = parseInt(strokeRange.value);
+  paintStroke = parseInt(strokeRange.value, 10);
   strokeVal.innerText = `${paintStroke}px`;
 });
 
@@ -357,7 +958,7 @@ function applyAxisSnap(x1: number, y1: number, x2: number, y2: number, isSnapPre
 paintCanvas.addEventListener("dragstart", (e) => e.preventDefault());
 
 paintCanvas.addEventListener("pointerdown", (e: PointerEvent) => {
-  if (!originalImg || e.button !== 0) return;
+  if (!workingImage || e.button !== 0 || isSpaceDown || isPanning) return;
   e.preventDefault();
   paintCanvas.setPointerCapture(e.pointerId);
 
@@ -381,12 +982,17 @@ paintCanvas.addEventListener("pointerdown", (e: PointerEvent) => {
     paintCtx.fillStyle = paintColor;
     paintCtx.textBaseline = "top";
     paintCtx.fillText(txt, startX, startY);
-    pushPaintHistory();
+    pushPaintHistory(true);
     return;
   }
 
+  try {
+    snapshotBeforeDrag = paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height);
+  } catch (err) {
+    console.error("getImageData 실패:", err);
+    return;
+  }
   isDrawing = true;
-  snapshotBeforeDrag = paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height);
 
   if (currentPaintTool === "pen") {
     paintCtx.beginPath();
@@ -420,8 +1026,10 @@ paintCanvas.addEventListener("pointermove", (e: PointerEvent) => {
     const blockSize = Math.max(12, effectiveStroke * 3);
     const bx = Math.max(0, Math.min(paintCanvas.width - 1, Math.floor(rawPos.x / blockSize) * blockSize));
     const by = Math.max(0, Math.min(paintCanvas.height - 1, Math.floor(rawPos.y / blockSize) * blockSize));
-    const pixel = paintCtx.getImageData(bx, by, 1, 1).data;
-    paintCtx.fillStyle = `rgb(${pixel[0]}, ${pixel[1]}, ${pixel[2]})`;
+    // 베이스 캔버스에서 실제 픽셀 색상을 샘플링하되, 투명 픽셀 위에는 불투명 블록을 칠하지 않음
+    const basePixel = paintBaseCtx.getImageData(bx, by, 1, 1).data;
+    if (basePixel[3] === 0) return;
+    paintCtx.fillStyle = `rgba(${basePixel[0]}, ${basePixel[1]}, ${basePixel[2]}, ${basePixel[3] / 255})`;
     paintCtx.fillRect(bx - blockSize / 2, by - blockSize / 2, blockSize * 1.5, blockSize * 1.5);
     return;
   }
@@ -450,7 +1058,7 @@ paintCanvas.addEventListener("pointermove", (e: PointerEvent) => {
     paintCtx.stroke();
   } else if (currentPaintTool === "crop") {
     paintCtx.save();
-    paintCtx.strokeStyle = "#22d3ee";
+    paintCtx.strokeStyle = "#2563EB";
     paintCtx.lineWidth = Math.max(2, scaleFactor * 2);
     paintCtx.setLineDash([8 * scaleFactor, 6 * scaleFactor]);
     paintCtx.strokeRect(startX, startY, w, h);
@@ -458,31 +1066,94 @@ paintCanvas.addEventListener("pointermove", (e: PointerEvent) => {
   }
 });
 
-paintCanvas.addEventListener("pointerup", (e: PointerEvent) => {
+paintCanvas.addEventListener("pointercancel", (e: PointerEvent) => {
   if (!isDrawing) return;
   isDrawing = false;
   try {
     paintCanvas.releasePointerCapture(e.pointerId);
-  } catch {}
+  } catch { }
+  if (snapshotBeforeDrag) {
+    paintCtx.putImageData(snapshotBeforeDrag, 0, 0);
+    snapshotBeforeDrag = null;
+  }
+});
 
-  if (currentPaintTool === "crop" && snapshotBeforeDrag) {
+paintCanvas.addEventListener("pointerup", async (e: PointerEvent) => {
+  if (!isDrawing) return;
+  isDrawing = false;
+  try {
+    paintCanvas.releasePointerCapture(e.pointerId);
+  } catch { }
+
+  const snapshot = snapshotBeforeDrag;
+  snapshotBeforeDrag = null;
+
+  if (currentPaintTool === "crop" && snapshot && workingImage) {
     const rawPos = getCanvasCoords(e);
     const pos = applyAxisSnap(startX, startY, rawPos.x, rawPos.y, e.shiftKey || e.altKey, "crop");
-    const cw = Math.abs(pos.x - startX);
-    const ch = Math.abs(pos.y - startY);
-    const cx = Math.max(0, Math.min(startX, pos.x));
-    const cy = Math.max(0, Math.min(startY, pos.y));
+    const x1 = Math.max(0, Math.min(paintCanvas.width, startX));
+    const y1 = Math.max(0, Math.min(paintCanvas.height, startY));
+    const x2 = Math.max(0, Math.min(paintCanvas.width, pos.x));
+    const y2 = Math.max(0, Math.min(paintCanvas.height, pos.y));
+    const cx = Math.round(Math.min(x1, x2));
+    const cy = Math.round(Math.min(y1, y2));
+    const cw = Math.round(Math.abs(x2 - x1));
+    const ch = Math.round(Math.abs(y2 - y1));
 
-    paintCtx.putImageData(snapshotBeforeDrag, 0, 0);
+    // 점선 선택 박스 제거
+    paintCtx.putImageData(snapshot, 0, 0);
+
     if (cw > 10 && ch > 10) {
-      const cropped = paintCtx.getImageData(cx, cy, cw, ch);
-      paintCanvas.width = Math.round(cw);
-      paintCanvas.height = Math.round(ch);
-      paintCtx.putImageData(cropped, 0, 0);
-      paintResInfo.innerText = `${paintCanvas.width} x ${paintCanvas.height} px`;
+      const hadMarkings = hasMarkings();
+      const croppedBaseCanvas = document.createElement("canvas");
+      croppedBaseCanvas.width = cw;
+      croppedBaseCanvas.height = ch;
+      croppedBaseCanvas.getContext("2d")!.drawImage(paintBaseCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
+
+      const croppedMarkingData = paintCtx.getImageData(cx, cy, cw, ch);
+      const outMime = workingImage.isCutout || workingImage.hasAlpha ? "image/png" : workingImage.mimeType;
+      const croppedBlob = await canvasToBlob(
+        croppedBaseCanvas,
+        outMime,
+        outMime === "image/png" ? undefined : workingImage.quality
+      );
+
+      if (croppedBlob) {
+        const url = registerSessionUrl(croppedBlob);
+        const croppedImg = await loadImageFromUrl(url);
+        const croppedState: WorkingImageState = {
+          img: croppedImg,
+          blob: croppedBlob,
+          url,
+          mimeType: outMime,
+          quality: workingImage.quality,
+          hasAlpha: workingImage.hasAlpha,
+          isCutout: workingImage.isCutout,
+          stageLabel: `자르기 (${cw}×${ch})`,
+        };
+
+        workingImage = croppedState;
+        aspectRatio = cw / ch;
+
+        paintBaseCanvas.width = cw;
+        paintBaseCanvas.height = ch;
+        paintBaseCtx.clearRect(0, 0, cw, ch);
+        paintBaseCtx.drawImage(croppedImg, 0, 0, cw, ch);
+
+        paintCanvas.width = cw;
+        paintCanvas.height = ch;
+        paintCtx.clearRect(0, 0, cw, ch);
+        paintCtx.putImageData(croppedMarkingData, 0, 0);
+
+        updatePaintHeaderBadges();
+        syncPaintStageLayout();
+        pushPaintHistory(hadMarkings, croppedState);
+      }
     }
+    return;
   }
-  pushPaintHistory();
+
+  pushPaintHistory(true);
 });
 
 function drawArrow(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number, width: number) {
@@ -503,107 +1174,257 @@ function drawArrow(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: nu
 }
 
 paintUndoBtn.addEventListener("click", () => {
-  if (paintHistory.length > 1) {
-    paintHistory.pop();
-    const prev = paintHistory[paintHistory.length - 1];
-    paintCanvas.width = prev.width;
-    paintCanvas.height = prev.height;
-    paintCtx.putImageData(prev, 0, 0);
-    paintResInfo.innerText = `${prev.width} x ${prev.height} px`;
+  if (paintHistory.length <= 1) return;
+  paintHistory.pop();
+  const prev = paintHistory[paintHistory.length - 1];
+
+  // 자르기(Crop) 등으로 베이스 이미지가 달라졌다면 베이스까지 함께 복원
+  if (workingImage !== prev.workingSnapshot) {
+    workingImage = prev.workingSnapshot;
+    aspectRatio = workingImage.img.width / workingImage.img.height;
+    paintBaseCanvas.width = workingImage.img.width;
+    paintBaseCanvas.height = workingImage.img.height;
+    paintBaseCtx.clearRect(0, 0, paintBaseCanvas.width, paintBaseCanvas.height);
+    paintBaseCtx.drawImage(workingImage.img, 0, 0);
   }
+
+  paintCanvas.width = prev.marking.width;
+  paintCanvas.height = prev.marking.height;
+  paintCtx.putImageData(prev.marking, 0, 0);
+
+  updatePaintHeaderBadges();
+  syncPaintStageLayout();
 });
 
+// 마킹만 지우기 (누끼·리사이즈·압축된 현재 베이스 이미지는 유지)
+paintClearMarkingsBtn.addEventListener("click", () => {
+  if (!workingImage) return;
+  paintCtx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
+  pushPaintHistory(false, workingImage);
+  flashButtonLabel(paintClearMarkingsBtn, "✅ 마킹 지움", 1000);
+});
+
+// 원본 이미지로 완전 되돌리기 (Reset)
 paintResetBtn.addEventListener("click", () => {
-  if (originalImg) initPaintCanvas(originalImg);
+  if (!sourceImage) return;
+  removedBgBlob = null;
+  removerInputUrl = null;
+  compressedBlob = null;
+  compressedForKey = "";
+  resizerDirty = false;
+  compressorDirty = false;
+  remResultImg.classList.add("hidden");
+  remPlaceholder.classList.remove("hidden");
+  remSyncNotice.classList.add("hidden");
+  sendRemoverToPaintBtn.classList.add("hidden");
+
+  applyWorkingImageState(sourceImage, false);
+  flashButtonLabel(paintResetBtn, "✅ 원본으로 복원됨", 1200);
 });
 
-applyPaintToOrigBtn.addEventListener("click", () => {
-  paintCanvas.toBlob((blob) => {
-    if (blob) {
-      loadFromBlob(blob, "edited-image.png", false);
-      alert("편집된 이미지가 원본으로 반영되었습니다! 이제 리사이저/압축기 탭에서도 편집본이 적용됩니다.");
-    }
-  }, "image/png");
+// [현재 베이스] + [마킹 레이어]를 병합해 새 작업 이미지로 확정
+applyPaintToOrigBtn.addEventListener("click", async () => {
+  if (!workingImage) return;
+  const flattened = await flattenWorkingAndMarkings();
+  if (!flattened) return;
+
+  await setWorkingImageFromBlob(flattened.blob, {
+    stageLabel: workingImage.isCutout ? "누끼 + 마킹 병합" : "마킹 병합본",
+    mimeType: flattened.mimeType,
+    quality: workingImage.quality,
+    hasAlpha: flattened.mimeType !== "image/jpeg" && workingImage.hasAlpha,
+    isCutout: flattened.mimeType !== "image/jpeg" && workingImage.isCutout,
+    preserveMarkings: false,
+  });
+
+  flashButtonLabel(applyPaintToOrigBtn, "✅ 작업 이미지에 병합 반영 완료!", 1800);
 });
 
 // ----------------------------------------------------
-// 4. 리사이저 / 압축기 / AI 누끼 / 파비콘
+// 4. 리사이저 / 압축기 / AI 누끼 / 파비콘 (작업 이미지 연계)
 // ----------------------------------------------------
 widthInput.addEventListener("input", () => {
-  if (lockAspect.checked && originalImg) {
-    heightInput.value = String(Math.round(Number(widthInput.value) / aspectRatio));
+  if (lockAspect.checked && workingImage) {
+    heightInput.value = String(Math.max(1, Math.round(Number(widthInput.value) / aspectRatio)));
   }
   renderResizer();
 });
 
 heightInput.addEventListener("input", () => {
-  if (lockAspect.checked && originalImg) {
-    widthInput.value = String(Math.round(Number(heightInput.value) * aspectRatio));
+  if (lockAspect.checked && workingImage) {
+    widthInput.value = String(Math.max(1, Math.round(Number(heightInput.value) * aspectRatio)));
   }
   renderResizer();
 });
 
 document.querySelectorAll(".preset-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    if (!originalImg) return;
+    if (!workingImage) return;
     const scale = parseFloat((btn as HTMLElement).dataset.scale || "1");
-    widthInput.value = String(Math.round(originalImg.width * scale));
-    heightInput.value = String(Math.round(originalImg.height * scale));
+    widthInput.value = String(Math.max(1, Math.round(workingImage.img.width * scale)));
+    heightInput.value = String(Math.max(1, Math.round(workingImage.img.height * scale)));
     renderResizer();
   });
 });
 
 function renderResizer() {
-  if (!originalImg) return;
-  const targetW = Math.max(1, parseInt(widthInput.value) || 1);
-  const targetH = Math.max(1, parseInt(heightInput.value) || 1);
+  if (!workingImage) return;
+  const targetW = Math.max(1, parseInt(widthInput.value, 10) || 1);
+  const targetH = Math.max(1, parseInt(heightInput.value, 10) || 1);
 
   resizerCanvas.width = targetW;
   resizerCanvas.height = targetH;
-  resizerCanvas.getContext("2d")!.drawImage(originalImg, 0, 0, targetW, targetH);
+  const ctx = resizerCanvas.getContext("2d")!;
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.drawImage(workingImage.img, 0, 0, targetW, targetH);
+  if (hasMarkings() && paintCanvas.width > 0 && paintCanvas.height > 0) {
+    ctx.drawImage(paintCanvas, 0, 0, targetW, targetH);
+  }
   resStats.innerText = `${targetW} x ${targetH} px`;
+  resizerDirty = targetW !== workingImage.img.width || targetH !== workingImage.img.height;
 }
 
-qualityRange.addEventListener("input", runCompressor);
-formatSelect.addEventListener("change", runCompressor);
+async function commitResizerToWorkingImage(): Promise<boolean> {
+  if (!workingImage) return false;
+  const targetW = Math.max(1, parseInt(widthInput.value, 10) || workingImage.img.width);
+  const targetH = Math.max(1, parseInt(heightInput.value, 10) || workingImage.img.height);
 
-function runCompressor() {
-  if (!originalImg) return;
-  const quality = parseInt(qualityRange.value) / 100;
+  // 베이스 이미지만 리사이즈해 작업 이미지로 갱신하고, 기존 마킹 레이어는 비례 리사이즈해 별도 레이어 유지
+  const baseCanvas = document.createElement("canvas");
+  baseCanvas.width = targetW;
+  baseCanvas.height = targetH;
+  const ctx = baseCanvas.getContext("2d")!;
+  ctx.clearRect(0, 0, targetW, targetH);
+
+  const outMime = workingImage.isCutout || workingImage.hasAlpha ? "image/png" : workingImage.mimeType;
+  if (outMime === "image/jpeg") {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetW, targetH);
+  }
+  ctx.drawImage(workingImage.img, 0, 0, targetW, targetH);
+
+  const blob = await canvasToBlob(baseCanvas, outMime, outMime === "image/png" ? undefined : workingImage.quality);
+  if (!blob) return false;
+
+  await setWorkingImageFromBlob(blob, {
+    stageLabel: `리사이즈 (${targetW}×${targetH})`,
+    mimeType: outMime,
+    quality: workingImage.quality,
+    hasAlpha: workingImage.hasAlpha,
+    isCutout: workingImage.isCutout,
+    preserveMarkings: true,
+  });
+
+  resizerDirty = false;
+  renderResizer();
+  return true;
+}
+
+applyResizerBtn.addEventListener("click", async () => {
+  const ok = await commitResizerToWorkingImage();
+  if (ok) flashButtonLabel(applyResizerBtn, "✅ 작업 이미지에 반영됨!");
+});
+
+sendResizerToPaintBtn.addEventListener("click", async () => {
+  if (resizerDirty) {
+    await commitResizerToWorkingImage();
+  }
+  await switchTab("paint");
+});
+
+qualityRange.addEventListener("input", () => {
+  compressorDirty = true;
+  void runCompressor();
+});
+formatSelect.addEventListener("change", () => {
+  compressorDirty = true;
+  void runCompressor();
+});
+
+async function runCompressor(): Promise<Blob | null> {
+  if (!workingImage) return null;
+  const reqToken = ++compressorRequestToken;
+  const quality = parseInt(qualityRange.value, 10) / 100;
   const format = formatSelect.value;
+  const key = `${workingImage.url}|${format}|${qualityRange.value}|${hasMarkings()}`;
   qualityVal.innerText = `${qualityRange.value}%`;
 
-  const tempCanvas = document.createElement("canvas");
-  tempCanvas.width = originalImg.width;
-  tempCanvas.height = originalImg.height;
-  tempCanvas.getContext("2d")!.drawImage(originalImg, 0, 0);
+  const fillOpaque = format === "image/jpeg";
+  const tempCanvas = createFlattenedCanvas(fillOpaque);
+  if (!tempCanvas) return null;
 
-  tempCanvas.toBlob(
-    (blob) => {
-      if (!blob) return;
-      compressedBlob = blob;
-      compResultImg.src = URL.createObjectURL(blob);
-      const cSize = blob.size;
-      compSizeText.innerText = `${(cSize / 1024).toFixed(1)} KB`;
-      const saved = Math.max(0, ((originalFileSize - cSize) / originalFileSize) * 100);
-      savedPctText.innerText = `-${saved.toFixed(1)}%`;
-    },
-    format,
-    quality
-  );
+  const blob = await canvasToBlob(tempCanvas, format, format === "image/png" ? undefined : quality);
+  if (!blob || reqToken !== compressorRequestToken) return null;
+
+  compressedBlob = blob;
+  compressedForKey = key;
+  compResultImg.src = registerSessionUrl(blob);
+  const cSize = blob.size;
+  compSizeText.innerText = formatFileSizeKB(cSize);
+
+  const baseSize = workingImage.blob.size || 1;
+  const diffPct = ((baseSize - cSize) / baseSize) * 100;
+  if (diffPct >= 0) {
+    savedPctText.innerText = `-${diffPct.toFixed(1)}%`;
+  } else {
+    savedPctText.innerText = `+${Math.abs(diffPct).toFixed(1)}%`;
+  }
+  return blob;
 }
 
+async function commitCompressorToWorkingImage(): Promise<boolean> {
+  if (!workingImage) return false;
+  const expectedKey = `${workingImage.url}|${formatSelect.value}|${qualityRange.value}|${hasMarkings()}`;
+  const blob = compressedBlob && compressedForKey === expectedKey ? compressedBlob : await runCompressor();
+  if (!blob) return false;
+
+  const format = formatSelect.value;
+  const quality = parseInt(qualityRange.value, 10) / 100;
+  const fmtLabel = format === "image/webp" ? "WEBP" : format === "image/png" ? "PNG" : "JPG";
+  const keepsAlpha = format !== "image/jpeg" && workingImage.hasAlpha;
+  const keepsCutout = format !== "image/jpeg" && workingImage.isCutout;
+
+  // runCompressor는 기존 마킹을 이미 합성해 압축했으므로 preserveMarkings: false로 중복 방지
+  await setWorkingImageFromBlob(blob, {
+    stageLabel: `압축 (${fmtLabel} ${qualityRange.value}%)`,
+    mimeType: format,
+    quality,
+    hasAlpha: keepsAlpha,
+    isCutout: keepsCutout,
+    preserveMarkings: false,
+  });
+
+  compressorDirty = false;
+  compOrigImg.src = workingImage.url;
+  origSizeText.innerText = formatFileSizeKB(workingImage.blob.size);
+  return true;
+}
+
+applyCompressorBtn.addEventListener("click", async () => {
+  const ok = await commitCompressorToWorkingImage();
+  if (ok) flashButtonLabel(applyCompressorBtn, "✅ 압축본이 작업 이미지로 반영됨!");
+});
+
+sendCompressorToPaintBtn.addEventListener("click", async () => {
+  const ok = await commitCompressorToWorkingImage();
+  if (ok) await switchTab("paint");
+});
+
 runRemoverBtn.addEventListener("click", async () => {
-  let targetBlob = originalFileBlob;
+  let targetBlob = workingImage?.blob || sourceImage?.blob || null;
   if (!targetBlob && viewerList[viewerIdx]) {
     targetBlob = await viewerList[viewerIdx].loadBlob();
-    originalFileBlob = targetBlob;
   }
   if (!targetBlob) return;
 
   loadingOverlay.classList.remove("hidden");
   loadingStatusText.innerText = "AI 모델 메모리 로드 중...";
   progressBar.style.width = "35%";
+
+  if (workingImage && !workingImage.isCutout) {
+    removerInputUrl = workingImage.url;
+    remOrigImg.src = removerInputUrl;
+  }
 
   try {
     // @ts-ignore
@@ -616,9 +1437,21 @@ runRemoverBtn.addEventListener("click", async () => {
     const resultBlob: Blob = await removeBackground(targetBlob);
     removedBgBlob = resultBlob;
 
-    remResultImg.src = URL.createObjectURL(resultBlob);
+    // 누끼 완료 즉시 투명 PNG를 현재 작업 이미지 및 그림판 베이스 캔버스로 반영
+    const updated = await setWorkingImageFromBlob(resultBlob, {
+      stageLabel: "AI 누끼",
+      mimeType: "image/png",
+      quality: 1,
+      hasAlpha: true,
+      isCutout: true,
+      preserveMarkings: true,
+    });
+
+    remResultImg.src = updated ? updated.url : registerSessionUrl(resultBlob);
     remPlaceholder.classList.add("hidden");
     remResultImg.classList.remove("hidden");
+    remSyncNotice.classList.remove("hidden");
+    sendRemoverToPaintBtn.classList.remove("hidden");
     progressBar.style.width = "100%";
   } catch (err: any) {
     alert("배경 제거 중 오류 발생: " + (err?.message || err));
@@ -627,30 +1460,39 @@ runRemoverBtn.addEventListener("click", async () => {
   }
 });
 
-function generateFavicons(img: HTMLImageElement) {
+sendRemoverToPaintBtn.addEventListener("click", () => {
+  void switchTab("paint");
+});
+
+function generateFavicons() {
+  const sourceCanvas = createFlattenedCanvas(false);
+  if (!sourceCanvas) return;
+
   faviconGrid.innerHTML = "";
   FAVICON_SIZES.forEach((item) => {
     const c = document.createElement("canvas");
     c.width = item.size;
     c.height = item.size;
-    c.getContext("2d")!.drawImage(img, 0, 0, item.size, item.size);
+    const ctx = c.getContext("2d")!;
+    ctx.clearRect(0, 0, item.size, item.size);
+    ctx.drawImage(sourceCanvas, 0, 0, item.size, item.size);
     const dataUrl = c.toDataURL("image/png");
 
     const card = document.createElement("div");
-    card.className = "bg-slate-900 border border-slate-800 p-3 rounded-xl flex flex-col items-center text-center";
+    card.className = "bg-[#FFFFFF] border-[1.5px] border-[#CBD5E1] p-3 rounded-lg flex flex-col items-center text-center";
     card.innerHTML = `
-      <div class="w-12 h-12 bg-slate-950 rounded-lg flex items-center justify-center p-1.5 mb-2 border border-slate-800">
+      <div class="w-12 h-12 rounded-md flex items-center justify-center p-1.5 mb-2 border border-[#CBD5E1] checkerboard">
         <img src="${dataUrl}" class="max-h-full max-w-full object-contain" />
       </div>
-      <span class="text-xs font-bold text-white">${item.size}x${item.size}</span>
-      <span class="text-[10px] text-slate-500 mb-2">${item.desc}</span>
+      <span class="text-xs font-semibold text-[#0F172A]">${item.size}x${item.size}</span>
+      <span class="text-[10px] text-[#64748B] mb-2">${item.desc}</span>
     `;
 
     const dlBtn = document.createElement("button");
-    dlBtn.className = "w-full py-1 bg-slate-800 hover:bg-slate-700 text-cyan-400 rounded text-[11px] font-semibold border border-slate-700 transition";
+    dlBtn.className = "tl-btn-primary w-full py-1 rounded-md text-[11px]";
     dlBtn.innerText = "개별 저장";
     dlBtn.onclick = () => {
-      c.toBlob((b) => b && saveBlobToDisk(b, item.name), "image/png");
+      c.toBlob((b) => b && void saveBlobToDisk(b, item.name), "image/png");
     };
 
     card.appendChild(dlBtn);
@@ -666,61 +1508,154 @@ copyMetaBtn.addEventListener("click", () => {
 });
 
 // ----------------------------------------------------
-// 5. 저장 & 복사 통합 출력
+// 5. 병합 저장(Flatten & Export) & 클립보드 복사
 // ----------------------------------------------------
-async function getActiveOutputBlob(): Promise<{ blob: Blob; defaultName: string } | null> {
-  if (!originalImg) return null;
+async function getActiveOutputBlob(forClipboard = false): Promise<{ blob: Blob; defaultName: string } | null> {
+  if (!workingImage) return null;
+
+  if (currentTab === "paint") {
+    const flattened = await flattenWorkingAndMarkings({ forcePng: forClipboard });
+    if (!flattened) return null;
+    const ext = getExtensionForMime(flattened.mimeType);
+    const prefix = workingImage.isCutout ? "cutout-annotated" : "annotated";
+    return { blob: flattened.blob, defaultName: `${prefix}-${Date.now()}.${ext}` };
+  }
 
   if (currentTab === "viewer") {
-    let b = originalFileBlob;
-    if (!b && viewerList[viewerIdx]) {
-      b = await viewerList[viewerIdx].loadBlob();
+    if (hasMarkings() || forClipboard) {
+      const flattened = await flattenWorkingAndMarkings({ forcePng: forClipboard });
+      if (!flattened) return null;
+      const ext = getExtensionForMime(flattened.mimeType);
+      const baseName = (viewerFileName.innerText || "image").replace(/\.[^.]+$/, "");
+      return { blob: flattened.blob, defaultName: `${baseName}${hasMarkings() ? "-annotated" : ""}.${ext}` };
     }
-    return b ? { blob: b, defaultName: viewerFileName.innerText || "image.png" } : null;
-  } else if (currentTab === "paint") {
-    return new Promise((resolve) => {
-      paintCanvas.toBlob((b) => {
-        resolve(b ? { blob: b, defaultName: `annotated-${Date.now()}.png` } : null);
-      }, "image/png");
-    });
-  } else if (currentTab === "resizer") {
-    return new Promise((resolve) => {
-      resizerCanvas.toBlob((b) => {
-        resolve(b ? { blob: b, defaultName: `resized-${resizerCanvas.width}x${resizerCanvas.height}.png` } : null);
-      }, "image/png");
-    });
-  } else if (currentTab === "compressor" && compressedBlob) {
-    const ext = formatSelect.value === "image/webp" ? "webp" : formatSelect.value === "image/png" ? "png" : "jpg";
-    return { blob: compressedBlob, defaultName: `compressed.${ext}` };
-  } else if (currentTab === "remover") {
-    if (!removedBgBlob) {
+    const ext = getExtensionForMime(workingImage.mimeType);
+    const defaultName =
+      workingImage === sourceImage
+        ? viewerFileName.innerText || `image.${ext}`
+        : `${workingImage.isCutout ? "cutout" : "edited"}-${Date.now()}.${ext}`;
+    return { blob: workingImage.blob, defaultName };
+  }
+
+  if (currentTab === "resizer") {
+    const outMime = forClipboard || workingImage.isCutout || workingImage.hasAlpha ? "image/png" : workingImage.mimeType;
+    const targetW = resizerCanvas.width;
+    const targetH = resizerCanvas.height;
+
+    const exportCanvas = document.createElement("canvas");
+    exportCanvas.width = targetW;
+    exportCanvas.height = targetH;
+    const ctx = exportCanvas.getContext("2d")!;
+    ctx.clearRect(0, 0, targetW, targetH);
+    if (outMime === "image/jpeg") {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, targetW, targetH);
+    }
+    ctx.drawImage(resizerCanvas, 0, 0);
+
+    const blob = await canvasToBlob(exportCanvas, outMime, outMime === "image/png" ? undefined : workingImage.quality);
+    const ext = getExtensionForMime(outMime);
+    return blob ? { blob, defaultName: `resized-${targetW}x${targetH}.${ext}` } : null;
+  }
+
+  if (currentTab === "compressor") {
+    const blob = compressedBlob || (await runCompressor());
+    if (!blob) return null;
+    const ext = getExtensionForMime(formatSelect.value);
+    return { blob, defaultName: `compressed.${ext}` };
+  }
+
+  if (currentTab === "remover") {
+    if (!removedBgBlob && !workingImage.isCutout) {
       alert("먼저 [AI 배경 제거 실행] 버튼을 눌러 배경을 제거해주세요.");
       return null;
     }
-    return { blob: removedBgBlob, defaultName: `cutout-nobg.png` };
-  } else if (currentTab === "favicon") {
-    return new Promise((resolve) => {
-      const c = document.createElement("canvas");
-      c.width = 32;
-      c.height = 32;
-      c.getContext("2d")!.drawImage(originalImg!, 0, 0, 32, 32);
-      c.toBlob((b) => resolve(b ? { blob: b, defaultName: "favicon-32x32.png" } : null), "image/png");
-    });
+    if (hasMarkings()) {
+      const flattened = await flattenWorkingAndMarkings({ forcePng: true });
+      return flattened ? { blob: flattened.blob, defaultName: `cutout-annotated-${Date.now()}.png` } : null;
+    }
+    const cutoutBlob = removedBgBlob || workingImage.blob;
+    return { blob: cutoutBlob, defaultName: "cutout-nobg.png" };
   }
+
+  if (currentTab === "favicon") {
+    const sourceCanvas = createFlattenedCanvas(false);
+    if (!sourceCanvas) return null;
+    const c = document.createElement("canvas");
+    c.width = 32;
+    c.height = 32;
+    const ctx = c.getContext("2d")!;
+    ctx.clearRect(0, 0, 32, 32);
+    ctx.drawImage(sourceCanvas, 0, 0, 32, 32);
+    const blob = await canvasToBlob(c, "image/png");
+    return blob ? { blob, defaultName: "favicon-32x32.png" } : null;
+  }
+
   return null;
+}
+
+async function ensureBlobMatchesFilePathExtension(blob: Blob, filePath: string): Promise<Blob> {
+  const lower = filePath.toLowerCase();
+  let targetMime: string | null = null;
+  if (lower.endsWith(".png")) targetMime = "image/png";
+  else if (lower.endsWith(".webp")) targetMime = "image/webp";
+  else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) targetMime = "image/jpeg";
+
+  if (!targetMime || blob.type === targetMime) return blob;
+
+  const tempUrl = URL.createObjectURL(blob);
+  try {
+    const img = await loadImageFromUrl(tempUrl);
+    const c = document.createElement("canvas");
+    c.width = img.width;
+    c.height = img.height;
+    const ctx = c.getContext("2d")!;
+    ctx.clearRect(0, 0, img.width, img.height);
+    if (targetMime === "image/jpeg") {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, img.width, img.height);
+    }
+    ctx.drawImage(img, 0, 0);
+    const converted = await canvasToBlob(c, targetMime, targetMime === "image/png" ? undefined : workingImage?.quality ?? 0.92);
+    return converted || blob;
+  } finally {
+    URL.revokeObjectURL(tempUrl);
+  }
 }
 
 async function saveBlobToDisk(blob: Blob, defaultName: string) {
   try {
+    const ext = defaultName.split(".").pop()?.toLowerCase() || "png";
+    const filters =
+      ext === "webp"
+        ? [
+            { name: "WebP Image", extensions: ["webp"] },
+            { name: "PNG Image (투명 지원)", extensions: ["png"] },
+            { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
+          ]
+        : ext === "jpg" || ext === "jpeg"
+          ? [
+              { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
+              { name: "PNG Image (투명 지원)", extensions: ["png"] },
+              { name: "WebP Image", extensions: ["webp"] },
+            ]
+          : [
+              { name: "PNG Image (투명 지원)", extensions: ["png"] },
+              { name: "WebP Image", extensions: ["webp"] },
+              { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
+            ];
+
     const filePath = await save({
       defaultPath: defaultName,
-      filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      filters,
     });
 
     if (!filePath) {
       console.log("저장 취소됨");
       return;
     }
+
+    const finalBlob = await ensureBlobMatchesFilePathExtension(blob, filePath);
 
     const reader = new FileReader();
     reader.onloadend = async () => {
@@ -742,35 +1677,43 @@ async function saveBlobToDisk(blob: Blob, defaultName: string) {
         alert("Rust 저장 실패:\n" + invokeErr);
       }
     };
-    reader.readAsDataURL(blob);
+    reader.readAsDataURL(finalBlob);
   } catch (err: any) {
     alert("다이얼로그 처리 실패:\n" + err);
   }
 }
 
 saveFileBtn.addEventListener("click", async () => {
-  const output = await getActiveOutputBlob();
+  const output = await getActiveOutputBlob(false);
   if (output) await saveBlobToDisk(output.blob, output.defaultName);
 });
 
 copyClipboardBtn.addEventListener("click", async () => {
-  const output = await getActiveOutputBlob();
+  const output = await getActiveOutputBlob(true);
   if (!output) return;
   try {
-    const imgUrl = URL.createObjectURL(output.blob);
-    const img = new Image();
-    img.src = imgUrl;
-    await new Promise((r) => (img.onload = r));
-    const c = document.createElement("canvas");
-    c.width = img.width;
-    c.height = img.height;
-    c.getContext("2d")!.drawImage(img, 0, 0);
-    const pngBlob = await new Promise<Blob | null>((r) => c.toBlob(r, "image/png"));
+    let pngBlob: Blob | null = null;
+    if (output.blob.type === "image/png") {
+      pngBlob = output.blob;
+    } else {
+      const imgUrl = URL.createObjectURL(output.blob);
+      try {
+        const img = await loadImageFromUrl(imgUrl);
+        const c = document.createElement("canvas");
+        c.width = img.width;
+        c.height = img.height;
+        const ctx = c.getContext("2d")!;
+        ctx.clearRect(0, 0, img.width, img.height);
+        ctx.drawImage(img, 0, 0);
+        pngBlob = await canvasToBlob(c, "image/png");
+      } finally {
+        URL.revokeObjectURL(imgUrl);
+      }
+    }
+
     if (pngBlob) {
       await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
-      const origText = copyClipboardBtn.innerText;
-      copyClipboardBtn.innerText = "✅ 클립보드 복사됨!";
-      setTimeout(() => (copyClipboardBtn.innerText = origText), 1500);
+      flashButtonLabel(copyClipboardBtn, "✅ 클립보드 복사됨!", 1500);
     }
   } catch (err) {
     alert("클립보드 복사 실패: " + err);
@@ -784,10 +1727,10 @@ emptyDropZone.addEventListener("click", () => openFileBtn.click());
 
 hiddenFileInput.addEventListener("change", (e) => {
   const files = (e.target as HTMLInputElement).files;
-  if (files && files.length > 0) handleMultipleFiles(Array.from(files));
+  if (files && files.length > 0) void handleMultipleFiles(Array.from(files));
 });
 
-function handleMultipleFiles(files: File[]) {
+async function handleMultipleFiles(files: File[]) {
   const imgFiles = files.filter((f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name));
   if (imgFiles.length === 0) return;
 
@@ -796,8 +1739,8 @@ function handleMultipleFiles(files: File[]) {
     loadBlob: async () => f,
   }));
   viewerIdx = 0;
-  switchTab("viewer");
-  navigateViewer(0);
+  await switchTab("viewer");
+  await navigateViewer(0);
 }
 
 openFileBtn.addEventListener("click", async () => {
@@ -835,12 +1778,12 @@ async function triggerClipboardPaste(showErrorAlert = false) {
       const imgType = item.types.find((t) => t.startsWith("image/"));
       if (imgType) {
         const blob = await item.getType(imgType);
-        switchTab("viewer");
-        loadFromBlob(blob, "clipboard.png", true);
+        await switchTab("viewer");
+        await loadFromBlob(blob, "clipboard.png", true);
         return;
       }
     }
-  } catch {}
+  } catch { }
 
   try {
     const clipImg = await readImage();
@@ -851,12 +1794,11 @@ async function triggerClipboardPaste(showErrorAlert = false) {
     c.height = size.height;
     const ctx = c.getContext("2d")!;
     ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), size.width, size.height), 0, 0);
-    c.toBlob((blob) => {
-      if (blob) {
-        switchTab("viewer");
-        loadFromBlob(blob, "clipboard.png", true);
-      }
-    }, "image/png");
+    const blob = await canvasToBlob(c, "image/png");
+    if (blob) {
+      await switchTab("viewer");
+      await loadFromBlob(blob, "clipboard.png", true);
+    }
   } catch {
     if (showErrorAlert) {
       alert("클립보드에 복사된 이미지가 없습니다.");
@@ -864,13 +1806,13 @@ async function triggerClipboardPaste(showErrorAlert = false) {
   }
 }
 
-pasteTriggerBtn.addEventListener("click", () => triggerClipboardPaste(true));
+pasteTriggerBtn.addEventListener("click", () => void triggerClipboardPaste(true));
 
 window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => {
   e.preventDefault();
   if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-    handleMultipleFiles(Array.from(e.dataTransfer.files));
+    void handleMultipleFiles(Array.from(e.dataTransfer.files));
   }
 });
 
@@ -881,8 +1823,10 @@ window.addEventListener("paste", (e: ClipboardEvent) => {
     if (item.type.startsWith("image/")) {
       const file = item.getAsFile();
       if (file) {
-        switchTab("viewer");
-        loadFromBlob(file, "clipboard.png", true);
+        void (async () => {
+          await switchTab("viewer");
+          await loadFromBlob(file, "clipboard.png", true);
+        })();
         return;
       }
     }
@@ -893,11 +1837,11 @@ window.addEventListener("keydown", async (e) => {
   if (currentTab === "viewer" && viewerList.length > 1) {
     if (e.key === "ArrowRight" || e.key === "ArrowDown") {
       e.preventDefault();
-      navigateViewer(1);
+      await navigateViewer(1);
       return;
     } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
       e.preventDefault();
-      navigateViewer(-1);
+      await navigateViewer(-1);
       return;
     }
   }
@@ -914,34 +1858,47 @@ window.addEventListener("keydown", async (e) => {
   }
 });
 
-function loadFromBlob(blob: Blob, fileName = "image.png", resetViewerList = true) {
-  originalFileBlob = blob.type ? blob : new Blob([blob], { type: "image/png" });
-  originalFileSize = originalFileBlob.size;
+async function loadFromBlob(blob: Blob, fileName = "image.png", resetViewerList = true) {
+  const mimeType = blob.type || "image/png";
+  const normalizedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
+
+  revokeSessionUrls();
   removedBgBlob = null;
+  removerInputUrl = null;
+  compressedBlob = null;
+  compressedForKey = "";
+  resizerDirty = false;
+  compressorDirty = false;
+  remResultImg.classList.add("hidden");
+  remPlaceholder.classList.remove("hidden");
+  remSyncNotice.classList.add("hidden");
+  sendRemoverToPaintBtn.classList.add("hidden");
 
   if (resetViewerList) {
-    viewerList = [{ name: fileName, loadBlob: async () => originalFileBlob! }];
+    viewerList = [{ name: fileName, loadBlob: async () => normalizedBlob }];
     viewerIdx = 0;
     viewerFileName.innerText = fileName;
     viewerIndex.innerText = "1 / 1";
   }
 
-  const url = URL.createObjectURL(originalFileBlob);
-  const img = new Image();
-  img.crossOrigin = "anonymous";
-  img.onload = () => {
-    originalImg = img;
-    aspectRatio = img.width / img.height;
+  const state = await setWorkingImageFromBlob(normalizedBlob, {
+    stageLabel: "원본",
+    mimeType,
+    quality: 0.92,
+    hasAlpha: mimeType === "image/png" || mimeType === "image/webp" || mimeType === "image/gif",
+    isCutout: false,
+    preserveMarkings: false,
+  });
 
-    emptyDropZone.classList.add("hidden");
-    activeWorkspace.classList.remove("hidden");
+  if (!state) return;
+  sourceImage = state;
 
-    viewerImg.src = url;
-    viewerRes.innerText = `${img.width} x ${img.height} px`;
-    isViewerZoomed = false;
-    viewerImg.style.transform = "scale(1)";
-  };
-  img.src = url;
+  emptyDropZone.classList.add("hidden");
+  activeWorkspace.classList.remove("hidden");
+  isViewerZoomed = false;
+  viewerImg.style.transform = "scale(1)";
+
+  await syncActiveTabView(currentTab);
 }
 
 try {
@@ -951,5 +1908,61 @@ try {
         await loadSingleFileAndScanFolder(event.payload.paths[0], true);
       }
     })
-    .catch(() => {});
-} catch {}
+    .catch(() => { });
+} catch { }
+
+async function loadInitialOpenedFile() {
+  try {
+    const openedFile = await invoke<string | null>("get_opened_file");
+    if (openedFile) {
+      await loadSingleFileAndScanFolder(openedFile, true);
+    }
+  } catch (err) {
+    console.warn("초기 실행 파일 로드 실패:", err);
+  }
+}
+
+void loadInitialOpenedFile();
+
+// ----------------------------------------------------
+// 7. 프로그램 정보 (About) 모달 제어
+// ----------------------------------------------------
+const aboutBtn = document.getElementById("aboutBtn");
+const aboutFooterLink = document.getElementById("aboutFooterLink");
+const aboutModal = document.getElementById("aboutModal");
+const aboutCloseBtn = document.getElementById("aboutCloseBtn");
+
+function openAboutModal() {
+  aboutModal?.classList.remove("hidden");
+}
+
+function closeAboutModal() {
+  aboutModal?.classList.add("hidden");
+}
+
+aboutBtn?.addEventListener("click", openAboutModal);
+aboutFooterLink?.addEventListener("click", openAboutModal);
+aboutCloseBtn?.addEventListener("click", closeAboutModal);
+aboutModal?.addEventListener("click", (e) => {
+  if (e.target === aboutModal) closeAboutModal();
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && aboutModal && !aboutModal.classList.contains("hidden")) {
+    closeAboutModal();
+  }
+});
+
+// 외부 링크는 앱 내부 웹뷰가 아닌 OS 기본 웹 브라우저로 열기 (Tauri v2 opener 플러그인)
+document.querySelectorAll<HTMLAnchorElement>("a[data-external-url]").forEach((anchor) => {
+  anchor.addEventListener("click", async (e) => {
+    e.preventDefault();
+    const url = anchor.dataset.externalUrl || anchor.href;
+    if (!url) return;
+    try {
+      await openUrl(url);
+    } catch (err) {
+      console.error("Failed to open external URL via Tauri opener:", err);
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  });
+});
